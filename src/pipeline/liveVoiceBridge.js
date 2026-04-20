@@ -1,4 +1,6 @@
 import { Modality } from '@google/genai';
+import fs from 'node:fs';
+import path from 'node:path';
 import { mimeTypePcm16Le, normalizeToRawPcm16LeMono } from '../audio/pcmRaw.js';
 import { resamplePcm16Mono } from '../audio/pcmResample.js';
 import { AudioSocketFrameParser, encodeFrame, FrameType } from '../audiosocket/framing.js';
@@ -8,6 +10,35 @@ import { log } from '../logger.js';
 const LIVE_SYSTEM_INSTRUCTION = `You are a friendly Australian phone assistant on a live voice call.
 Keep replies short and natural for spoken conversation.
 Do not use lists, markdown, or special formatting.`;
+const FRAME_INTERVAL_MS = 20;
+const BYTES_PER_SAMPLE_PCM16 = 2;
+const GEMINI_SEND_CHUNK_MS = 100;
+const INITIAL_SILENCE_FRAMES = 5;
+const RECORDINGS_DIR = path.resolve(process.cwd(), 'recordings');
+
+function ulawToLinear(uVal) {
+  const u = (~uVal) & 0xff;
+  let t = ((u & 0x0f) << 3) + 0x84;
+  t <<= (u & 0x70) >> 4;
+  return (u & 0x80) !== 0 ? 0x84 - t : t - 0x84;
+}
+
+/**
+ * Asterisk should send PCM16LE for AudioSocket 0x10, but some setups leak G.711 u-law.
+ * If payload is exactly 160 bytes (20 ms @ 8k), decode as a compatibility fallback.
+ * @param {Buffer} payload
+ * @returns {Buffer}
+ */
+function decodeUlawCompat(payload) {
+  if (payload.length !== 160) {
+    return payload;
+  }
+  const out = Buffer.allocUnsafe(payload.length * 2);
+  for (let i = 0; i < payload.length; i++) {
+    out.writeInt16LE(ulawToLinear(payload[i]), i * 2);
+  }
+  return out;
+}
 
 /**
  * @typedef {{
@@ -39,6 +70,27 @@ export class LiveVoiceBridge {
     this.phase = 'awaitingUuid';
     /** @type {Promise<void> | null} */
     this._startingLive = null;
+    this.asteriskFrameBytes = Math.floor(
+      (this.bridgeConfig.asteriskPcmHz * BYTES_PER_SAMPLE_PCM16 * FRAME_INTERVAL_MS) / 1000,
+    );
+    this.geminiFrameBytes = Math.floor(
+      (this.bridgeConfig.geminiInputHz * BYTES_PER_SAMPLE_PCM16 * FRAME_INTERVAL_MS) / 1000,
+    );
+    this.geminiBatchBytes = this.geminiFrameBytes * Math.max(1, Math.floor(GEMINI_SEND_CHUNK_MS / FRAME_INTERVAL_MS));
+    /** @type {Buffer} */
+    this._toAsteriskBuffer = Buffer.alloc(0);
+    /** @type {Buffer} */
+    this._toGeminiBuffer = Buffer.alloc(0);
+    /** @type {NodeJS.Timeout | null} */
+    this._asteriskFlushTimer = null;
+    /** @type {NodeJS.Timeout | null} */
+    this._geminiFlushTimer = null;
+    /** @type {string | null} */
+    this.callUuid = null;
+    /** @type {import('node:fs').WriteStream | null} */
+    this._asteriskOutWriter = null;
+    this._recordingStartTs = Date.now();
+    this._silencePrimingLeft = INITIAL_SILENCE_FRAMES;
   }
 
   start() {
@@ -46,6 +98,7 @@ export class LiveVoiceBridge {
     log.info('AudioSocket connection', { remote });
 
     this.socket.setNoDelay(true);
+    this.startPacingLoops();
 
     this.socket.on('data', (chunk) => {
       void this.handleSocketData(chunk);
@@ -59,6 +112,16 @@ export class LiveVoiceBridge {
     this.socket.on('close', () => {
       void this.stop();
     });
+  }
+
+  startPacingLoops() {
+    this._asteriskFlushTimer = setInterval(() => {
+      void this.flushAsteriskFrame();
+    }, FRAME_INTERVAL_MS);
+
+    this._geminiFlushTimer = setInterval(() => {
+      void this.flushGeminiFrame();
+    }, FRAME_INTERVAL_MS);
   }
 
   /**
@@ -78,21 +141,52 @@ export class LiveVoiceBridge {
         return;
       }
 
+      if (frame.type === FrameType.DTMF) {
+        this.handleDtmf(frame.payload);
+        continue;
+      }
+
       if (this.phase === 'awaitingUuid') {
         if (frame.type === FrameType.UUID) {
+          if (frame.payload.length !== 16) {
+            log.error('Invalid AudioSocket UUID payload length', {
+              expected: 16,
+              received: frame.payload.length,
+            });
+            await this.stop();
+            return;
+          }
           const callUuid = frame.payload.toString('hex');
+          this.callUuid = callUuid;
           log.info('AudioSocket call UUID', { callUuid });
           this.phase = 'live';
           this._startingLive = this.openGeminiLive(callUuid);
           await this._startingLive;
+        } else {
+          log.info('Ignoring pre-UUID AudioSocket frame', { type: frame.type });
         }
         continue;
       }
 
       if (frame.type === FrameType.PCM_8K && frame.payload.length > 0) {
         await this.sendUpstreamPcm(frame.payload);
+      } else if (frame.type === FrameType.UUID) {
+        log.info('Ignoring duplicate AudioSocket UUID frame');
+      } else if (frame.type !== FrameType.PCM_8K) {
+        log.info('Ignoring unsupported AudioSocket frame type', { type: frame.type });
       }
     }
+  }
+
+  /**
+   * @param {Buffer} payload
+   */
+  handleDtmf(payload) {
+    if (payload.length === 0) {
+      return;
+    }
+    const dtmf = payload.subarray(0, 1).toString('ascii');
+    log.info('AudioSocket DTMF received', { dtmf });
   }
 
   /**
@@ -161,7 +255,7 @@ export class LiveVoiceBridge {
       return;
     }
 
-    const raw8k = normalizeToRawPcm16LeMono(pcm8k);
+    const raw8k = normalizeToRawPcm16LeMono(decodeUlawCompat(pcm8k));
     if (raw8k.length === 0) {
       return;
     }
@@ -176,9 +270,23 @@ export class LiveVoiceBridge {
       return;
     }
 
+    this._toGeminiBuffer = Buffer.concat([this._toGeminiBuffer, pcmForGemini]);
+  }
+
+  async flushGeminiFrame() {
+    if (this.closed || !this.session || this.geminiFrameBytes < 1) {
+      return;
+    }
+    if (this._toGeminiBuffer.length < this.geminiBatchBytes) {
+      return;
+    }
+
+    const frame = Buffer.from(this._toGeminiBuffer.subarray(0, this.geminiBatchBytes));
+    this._toGeminiBuffer = Buffer.from(this._toGeminiBuffer.subarray(this.geminiBatchBytes));
+
     this.session.sendRealtimeInput({
       audio: {
-        data: pcmForGemini.toString('base64'),
+        data: frame.toString('base64'),
         mimeType: mimeTypePcm16Le(this.bridgeConfig.geminiInputHz),
       },
     });
@@ -188,11 +296,70 @@ export class LiveVoiceBridge {
    * @param {Buffer} pcm8k
    */
   writePcmToAsterisk(pcm8k) {
-    if (this.closed || this.socket.destroyed || pcm8k.length === 0) {
+    if (this.closed || pcm8k.length === 0) {
       return;
     }
+    this._toAsteriskBuffer = Buffer.concat([this._toAsteriskBuffer, pcm8k]);
+  }
+
+  async flushAsteriskFrame() {
+    if (this.closed || this.socket.destroyed || this.asteriskFrameBytes < 1) {
+      return;
+    }
+    if (this.phase !== 'live') {
+      return;
+    }
+    /** @type {Buffer} */
+    let pcm8k;
+    if (this._silencePrimingLeft > 0) {
+      this._silencePrimingLeft -= 1;
+      pcm8k = Buffer.alloc(this.asteriskFrameBytes);
+    } else if (this._toAsteriskBuffer.length >= this.asteriskFrameBytes) {
+      pcm8k = Buffer.from(this._toAsteriskBuffer.subarray(0, this.asteriskFrameBytes));
+      this._toAsteriskBuffer = Buffer.from(this._toAsteriskBuffer.subarray(this.asteriskFrameBytes));
+    } else if (this._toAsteriskBuffer.length > 0) {
+      pcm8k = Buffer.alloc(this.asteriskFrameBytes);
+      this._toAsteriskBuffer.copy(pcm8k, 0, 0, this._toAsteriskBuffer.length);
+      this._toAsteriskBuffer = Buffer.alloc(0);
+    } else {
+      pcm8k = Buffer.alloc(this.asteriskFrameBytes);
+    }
+    this.writeAsteriskOutRecord(pcm8k);
     const frame = encodeFrame(FrameType.PCM_8K, pcm8k);
     this.socket.write(frame);
+  }
+
+  initAsteriskOutRecordWriter() {
+    if (this._asteriskOutWriter) {
+      return;
+    }
+    try {
+      fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
+      const callId = this.callUuid ?? 'unknown-call';
+      const fileName = `asterisk-out-${callId}-${this._recordingStartTs}.s16le`;
+      const filePath = path.join(RECORDINGS_DIR, fileName);
+      this._asteriskOutWriter = fs.createWriteStream(filePath, { flags: 'a' });
+      log.info('Recording outbound Asterisk PCM', { filePath, format: 's16le/8000/mono' });
+    } catch (err) {
+      log.error('Failed to initialize outbound PCM recorder', err);
+      this._asteriskOutWriter = null;
+    }
+  }
+
+  /**
+   * @param {Buffer} pcm8k
+   */
+  writeAsteriskOutRecord(pcm8k) {
+    if (pcm8k.length === 0) {
+      return;
+    }
+    if (!this._asteriskOutWriter) {
+      this.initAsteriskOutRecordWriter();
+    }
+    if (!this._asteriskOutWriter) {
+      return;
+    }
+    this._asteriskOutWriter.write(pcm8k);
   }
 
   async stop() {
@@ -206,6 +373,18 @@ export class LiveVoiceBridge {
       /* ignore */
     }
     this.session = null;
+    if (this._asteriskFlushTimer) {
+      clearInterval(this._asteriskFlushTimer);
+      this._asteriskFlushTimer = null;
+    }
+    if (this._geminiFlushTimer) {
+      clearInterval(this._geminiFlushTimer);
+      this._geminiFlushTimer = null;
+    }
+    if (this._asteriskOutWriter) {
+      this._asteriskOutWriter.end();
+      this._asteriskOutWriter = null;
+    }
     if (!this.socket.destroyed) {
       this.socket.end();
     }

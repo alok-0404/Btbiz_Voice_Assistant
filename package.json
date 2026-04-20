@@ -8,7 +8,12 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js"
   },
-  "keywords": ["gemini", "socket.io", "voice", "websocket"],
+  "keywords": [
+    "gemini",
+    "socket.io",
+    "voice",
+    "websocket"
+  ],
   "author": "",
   "license": "ISC",
   "engines": {
@@ -19,6 +24,7 @@
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
-    "socket.io": "^4.8.3"
+    "socket.io": "^4.8.3",
+    "sox": "^0.1.0"
   }
 }
